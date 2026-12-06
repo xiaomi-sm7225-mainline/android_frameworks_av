@@ -22,6 +22,7 @@
 
 #include <libyuv.h>
 
+#include <algorithm>
 #include <list>
 #include <mutex>
 
@@ -629,6 +630,41 @@ static const int16_t bt709Matrix[2][3][3] = {
     { { 47, 157, 16 }, { -26, -86, 112 }, { 112, -102, -10 } }, /* RANGE_LIMITED */
 };
 
+template <int R, int G, int B>
+static void ConvertRGBXToPlanarYUV(
+        const uint8_t *src, size_t srcStride, size_t width, size_t height,
+        uint8_t *dstY, uint8_t *dstU, uint8_t *dstV, size_t dstStride,
+        const int16_t (*weights)[3], int zeroLvl, int maxLvlLuma, int maxLvlChroma) {
+    const int wY[3] = { weights[0][0], weights[0][1], weights[0][2] };
+    const int wU[3] = { weights[1][0], weights[1][1], weights[1][2] };
+    const int wV[3] = { weights[2][0], weights[2][1], weights[2][2] };
+
+    for (size_t y = 0; y < height; ++y) {
+        const uint8_t *row = src + y * srcStride;
+        uint8_t *outY = dstY + y * dstStride;
+        for (size_t x = 0; x < width; ++x) {
+            const int r = row[4 * x + R], g = row[4 * x + G], b = row[4 * x + B];
+            const int luma = ((r * wY[0] + g * wY[1] + b * wY[2]) >> 8) + zeroLvl;
+            outY[x] = std::clamp(luma, zeroLvl, maxLvlLuma);
+        }
+
+        if (y & 1) {
+            continue;
+        }
+
+        // Chroma from the top-left pixel of each 2x2 block, as below.
+        uint8_t *outU = dstU + (y >> 1) * (dstStride >> 1);
+        uint8_t *outV = dstV + (y >> 1) * (dstStride >> 1);
+        for (size_t x = 0; x < (width + 1) / 2; ++x) {
+            const int r = row[8 * x + R], g = row[8 * x + G], b = row[8 * x + B];
+            const int u = ((r * wU[0] + g * wU[1] + b * wU[2]) >> 8) + 128;
+            const int v = ((r * wV[0] + g * wV[1] + b * wV[2]) >> 8) + 128;
+            outU[x] = std::clamp(u, zeroLvl, maxLvlChroma);
+            outV[x] = std::clamp(v, zeroLvl, maxLvlChroma);
+        }
+    }
+}
+
 status_t ConvertRGBToPlanarYUV(
         uint8_t *dstY, size_t dstStride, size_t dstVStride, size_t bufferSize,
         const C2GraphicView &src, C2Color::matrix_t colorMatrix, C2Color::range_t colorRange) {
@@ -657,6 +693,28 @@ status_t ConvertRGBToPlanarYUV(
     uint8_t zeroLvl =  colorRange == C2Color::RANGE_FULL ? 0 : 16;
     uint8_t maxLvlLuma =  colorRange == C2Color::RANGE_FULL ? 255 : 235;
     uint8_t maxLvlChroma =  colorRange == C2Color::RANGE_FULL ? 255 : 240;
+
+    // Interleaved 32-bit RGB: same arithmetic as below, in a form the
+    // compiler can vectorize.
+    const C2PlaneInfo &planeR = layout.planes[C2PlanarLayout::PLANE_R];
+    const C2PlaneInfo &planeG = layout.planes[C2PlanarLayout::PLANE_G];
+    const C2PlaneInfo &planeB = layout.planes[C2PlanarLayout::PLANE_B];
+    if (planeR.colInc == 4 && planeG.colInc == 4 && planeB.colInc == 4 &&
+            planeR.rowInc > 0 && planeR.rowInc == planeG.rowInc &&
+            planeR.rowInc == planeB.rowInc) {
+        const size_t width = src.crop().width;
+        const size_t height = src.crop().height;
+        if (pGreen == pRed + 1 && pBlue == pRed + 2) {
+            ConvertRGBXToPlanarYUV<0, 1, 2>(pRed, planeR.rowInc, width, height,
+                    dstY, dstU, dstV, dstStride, weights, zeroLvl, maxLvlLuma, maxLvlChroma);
+            return OK;
+        }
+        if (pGreen == pBlue + 1 && pRed == pBlue + 2) {
+            ConvertRGBXToPlanarYUV<2, 1, 0>(pBlue, planeB.rowInc, width, height,
+                    dstY, dstU, dstV, dstStride, weights, zeroLvl, maxLvlLuma, maxLvlChroma);
+            return OK;
+        }
+    }
 
 #define CLIP3(min,v,max) (((v) < (min)) ? (min) : (((max) > (v)) ? (v) : (max)))
     for (size_t y = 0; y < src.crop().height; ++y) {
